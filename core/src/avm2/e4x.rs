@@ -87,6 +87,32 @@ pub fn handle_input_multiname<'gc>(
     name
 }
 
+#[inline]
+fn intern_or_new_utf8<'gc>(activation: &mut Activation<'_, 'gc>, s: &str) -> AvmString<'gc> {
+    if s.is_empty() {
+        return istr!(activation.strings(), "");
+    }
+    if s.len() <= 32 {
+        let w = WString::from_utf8(s);
+        activation.strings().intern_wstr(w).into()
+    } else {
+        AvmString::new_utf8(activation.gc(), s)
+    }
+}
+
+#[inline]
+fn intern_or_new_utf8_bytes<'gc>(activation: &mut Activation<'_, 'gc>, bytes: &[u8]) -> AvmString<'gc> {
+    if bytes.is_empty() {
+        return istr!(activation.strings(), "");
+    }
+    if bytes.len() <= 32 {
+        let w = ruffle_wstr::from_utf8_bytes(bytes);
+        activation.strings().intern_wstr(w).into()
+    } else {
+        AvmString::new_utf8_bytes(activation.gc(), bytes)
+    }
+}
+
 pub use is_xml_name::is_xml_name;
 
 /// The underlying XML node data, based on E4XNode in avmplus
@@ -877,8 +903,8 @@ impl<'gc> E4XNode<'gc> {
             let is_whitespace_char = |c: &u8| matches!(*c, b'\t' | b'\n' | b'\r' | b' ');
             let is_whitespace_text = text.iter().all(is_whitespace_char);
             if !(is_text && ignore_white && is_whitespace_text) {
-                let text = AvmString::new_utf8_bytes(
-                    activation.gc(),
+                let text = intern_or_new_utf8_bytes(
+                    activation,
                     if is_text && ignore_white {
                         text.trim_ascii()
                     } else {
@@ -1101,7 +1127,7 @@ impl<'gc> E4XNode<'gc> {
         for attribute in attributes {
             let value_str = avm2_unescape(&attribute.value)
                 .map_err(|_| make_xml_error(activation, XmlErrorCode::ElementMalformed))?;
-            let value = AvmString::new_utf8(activation.gc(), value_str);
+            let value = intern_or_new_utf8(activation, &value_str);
 
             let (ns, local_name) = parser.resolver().resolve_attribute(attribute.key);
 
@@ -1118,9 +1144,9 @@ impl<'gc> E4XNode<'gc> {
                 }
                 ResolveResult::Bound(ns) => {
                     let prefix = attribute.key.prefix().map(|prefix| {
-                        AvmString::new_utf8_bytes(activation.gc(), prefix.into_inner())
+                        intern_or_new_utf8_bytes(activation, prefix.into_inner())
                     });
-                    let uri = AvmString::new_utf8_bytes(activation.gc(), ns.into_inner());
+                    let uri = intern_or_new_utf8_bytes(activation, ns.into_inner());
                     Some(E4XNamespace { prefix, uri })
                 }
                 ResolveResult::Unknown(ns) => {
@@ -1162,8 +1188,8 @@ impl<'gc> E4XNode<'gc> {
                 let prefix = bs
                     .name()
                     .prefix()
-                    .map(|prefix| AvmString::new_utf8_bytes(activation.gc(), prefix.into_inner()));
-                let uri = AvmString::new_utf8_bytes(activation.gc(), ns.into_inner());
+                    .map(|prefix| intern_or_new_utf8_bytes(activation, prefix.into_inner()));
+                let uri = intern_or_new_utf8_bytes(activation, ns.into_inner());
                 Some(E4XNamespace { prefix, uri })
             }
             ResolveResult::Unknown(ns) => {

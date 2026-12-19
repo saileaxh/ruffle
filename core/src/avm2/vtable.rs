@@ -23,6 +23,12 @@ pub struct VTable<'gc>(Gc<'gc, VTableData<'gc>>);
 #[derive(Collect, Default)]
 #[collect(no_drop)]
 struct VTableData<'gc> {
+    parent: Option<VTable<'gc>>,
+
+    slot_offset: usize,
+
+    method_offset: usize,
+
     scope: Option<ScopeChain<'gc>>,
 
     protected_namespace: Option<Namespace<'gc>>,
@@ -34,10 +40,10 @@ struct VTableData<'gc> {
 
     disp_metadata_table: HashMap<usize, Box<[Metadata<'gc>]>>,
 
-    /// slot_table is indexed by `slot_id`
+    /// slot_table is indexed by `slot_id - slot_offset`
     slot_table: Box<[SlotInfo<'gc>]>,
 
-    /// method_table is indexed by `disp_id`
+    /// method_table is indexed by `disp_id - method_offset`
     method_table: Box<[ClassBoundMethod<'gc>]>,
 }
 
@@ -75,6 +81,110 @@ impl<'gc> VTable<'gc> {
         VTable(Gc::new(mc, VTableData::default()))
     }
 
+    fn has_super_protected_traits(
+        defining_class_def: Class<'gc>,
+        superclass_vtable: Self,
+    ) -> bool {
+        if let Some(protected_namespace) = defining_class_def.protected_namespace()
+            && let Some(super_protected_namespace) = superclass_vtable.0.protected_namespace
+            && !protected_namespace.exact_version_match(super_protected_namespace)
+        {
+            let mut cur = Some(superclass_vtable);
+            while let Some(vt) = cur {
+                if vt
+                    .0
+                    .resolved_traits
+                    .iter()
+                    .any(|(_, ns, _)| ns.exact_version_match(super_protected_namespace))
+                {
+                    return true;
+                }
+                cur = vt.0.parent;
+            }
+        }
+        false
+    }
+
+    fn can_share_superclass_vtable(
+        defining_class_def: Class<'gc>,
+        superclass_vtable: Self,
+        check_interfaces: bool,
+    ) -> bool {
+        if !defining_class_def.traits().is_empty() {
+            return false;
+        }
+        if check_interfaces && !defining_class_def.all_interfaces().is_empty() {
+            return false;
+        }
+        !Self::has_super_protected_traits(defining_class_def, superclass_vtable)
+    }
+
+    fn can_use_incremental_vtable(
+        defining_class_def: Class<'gc>,
+        superclass_vtable: Self,
+        check_interfaces: bool,
+    ) -> bool {
+        if check_interfaces && !defining_class_def.all_interfaces().is_empty() {
+            return false;
+        }
+        if Self::has_super_protected_traits(defining_class_def, superclass_vtable) {
+            return false;
+        }
+        // Only use incremental mode if none of this class's traits override or extend
+        // an existing trait in the superclass chain.
+        for trait_data in defining_class_def.traits() {
+            if superclass_vtable.get_qname_trait(trait_data.name()).is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn get_qname_trait(self, name: QName<'gc>) -> Option<Property> {
+        let mut cur = Some(self);
+        while let Some(vt) = cur {
+            if let Some(prop) = vt.0.resolved_traits.get(name) {
+                return Some(*prop);
+            }
+            cur = vt.0.parent;
+        }
+        None
+    }
+
+    fn method_count(self) -> usize {
+        self.0.method_offset + self.0.method_table.len()
+    }
+
+    fn flatten_into(
+        self,
+        resolved_traits: &mut PropertyMap<'gc, Property>,
+        slot_metadata_table: &mut HashMap<usize, Box<[Metadata<'gc>]>>,
+        disp_metadata_table: &mut HashMap<usize, Box<[Metadata<'gc>]>>,
+        slot_table: &mut Vec<SlotInfo<'gc>>,
+        method_table: &mut Vec<ClassBoundMethod<'gc>>,
+    ) {
+        let mut chain = Vec::new();
+        let mut cur = Some(self);
+        while let Some(vt) = cur {
+            chain.push(vt);
+            cur = vt.0.parent;
+        }
+        chain.reverse();
+        for vt in chain {
+            for (local_name, ns, prop) in vt.0.resolved_traits.iter() {
+                resolved_traits.insert(QName::new(ns, local_name), *prop);
+            }
+            for (k, v) in &vt.0.slot_metadata_table {
+                slot_metadata_table.insert(*k, v.clone());
+            }
+            for (k, v) in &vt.0.disp_metadata_table {
+                disp_metadata_table.insert(*k, v.clone());
+            }
+            slot_table.extend_from_slice(&vt.0.slot_table);
+            method_table.extend_from_slice(&vt.0.method_table);
+        }
+    }
+
     /// Builds a new vtable by calculating the flattened list of instance traits
     /// that this class maintains.
     pub fn new(
@@ -84,11 +194,20 @@ impl<'gc> VTable<'gc> {
         superclass_vtable: Option<Self>,
         mc: &Mutation<'gc>,
     ) -> Result<Self, VTableInitError> {
+        if let Some(super_vt) = superclass_vtable
+            && Self::can_share_superclass_vtable(defining_class_def, super_vt, false)
+        {
+            return Ok(super_vt);
+        }
+
+        let incremental = superclass_vtable
+            .is_some_and(|svt| Self::can_use_incremental_vtable(defining_class_def, svt, false));
         let this = Self::init_vtable(
             defining_class_def,
             super_class_obj,
             scope,
             superclass_vtable,
+            incremental,
         )?;
         Ok(VTable(Gc::new(mc, this)))
     }
@@ -101,33 +220,123 @@ impl<'gc> VTable<'gc> {
         superclass_vtable: Option<Self>,
         context: &UpdateContext<'gc>,
     ) -> Result<Self, VTableInitError> {
+        if let Some(super_vt) = superclass_vtable
+            && Self::can_share_superclass_vtable(defining_class_def, super_vt, true)
+        {
+            return Ok(super_vt);
+        }
+
+        let incremental = superclass_vtable
+            .is_some_and(|svt| Self::can_use_incremental_vtable(defining_class_def, svt, true));
         let mut this = Self::init_vtable(
             defining_class_def,
             super_class_obj,
             scope,
             superclass_vtable,
+            incremental,
         )?;
-        Self::copy_interface_properties(&mut this, defining_class_def, context);
+        if !incremental {
+            Self::copy_interface_properties(&mut this, defining_class_def, context);
+        }
 
         Ok(VTable(Gc::new(context.gc(), this)))
     }
 
-    pub fn resolved_traits(self) -> &'gc PropertyMap<'gc, Property> {
-        &Gc::as_ref(self.0).resolved_traits
+    pub fn iter_resolved_traits(self) -> Vec<(AvmString<'gc>, Namespace<'gc>, Property)> {
+        if self.0.parent.is_none() {
+            return self
+                .0
+                .resolved_traits
+                .iter()
+                .map(|(n, ns, p)| (n, ns, *p))
+                .collect();
+        }
+        let mut chain = Vec::new();
+        let mut cur = Some(self);
+        while let Some(vt) = cur {
+            chain.push(vt);
+            cur = vt.0.parent;
+        }
+        chain.reverse();
+        let mut out = Vec::new();
+        for vt in chain {
+            for (n, ns, p) in vt.0.resolved_traits.iter() {
+                out.push((n, ns, *p));
+            }
+        }
+        out
+    }
+
+    pub fn init_slots(self) -> Box<[Lock<Value<'gc>>]> {
+        let total = self.slot_count();
+        if total == 0 {
+            return Box::new([]);
+        }
+        if self.0.parent.is_none() {
+            return self
+                .0
+                .slot_table
+                .iter()
+                .map(|slot_info| Lock::new(slot_info.default_value))
+                .collect::<Box<_>>();
+        }
+        let mut chain = Vec::new();
+        let mut cur = Some(self);
+        while let Some(vt) = cur {
+            chain.push(vt);
+            cur = vt.0.parent;
+        }
+        chain.reverse();
+        let mut slots = Vec::with_capacity(total);
+        for vt in chain {
+            for slot_info in vt.0.slot_table.iter() {
+                slots.push(Lock::new(slot_info.default_value));
+            }
+        }
+        slots.into_boxed_slice()
     }
 
     pub fn get_metadata_for_slot(self, slot_id: usize) -> Option<&'gc [Metadata<'gc>]> {
-        Gc::as_ref(self.0)
-            .slot_metadata_table
-            .get(&slot_id)
-            .map(|v| &**v)
+        let mut cur = Some(self);
+        while let Some(vt) = cur {
+            if let Some(meta) = Gc::as_ref(vt.0).slot_metadata_table.get(&slot_id) {
+                return Some(&**meta);
+            }
+            if slot_id >= vt.0.slot_offset {
+                return None;
+            }
+            cur = vt.0.parent;
+        }
+        None
     }
 
     pub fn get_metadata_for_disp(self, disp_id: usize) -> Option<&'gc [Metadata<'gc>]> {
-        Gc::as_ref(self.0)
-            .disp_metadata_table
-            .get(&disp_id)
-            .map(|v| &**v)
+        let mut cur = Some(self);
+        while let Some(vt) = cur {
+            if let Some(meta) = Gc::as_ref(vt.0).disp_metadata_table.get(&disp_id) {
+                return Some(&**meta);
+            }
+            if disp_id >= vt.0.method_offset {
+                return None;
+            }
+            cur = vt.0.parent;
+        }
+        None
+    }
+
+    fn find_slot_owner(self, slot_id: usize) -> Option<(VTable<'gc>, usize)> {
+        let mut cur = Some(self);
+        while let Some(vt) = cur {
+            if slot_id >= vt.0.slot_offset {
+                let local = slot_id - vt.0.slot_offset;
+                if local < vt.0.slot_table.len() {
+                    return Some((vt, local));
+                }
+                return None;
+            }
+            cur = vt.0.parent;
+        }
+        None
     }
 
     pub fn slot_class_name(
@@ -135,10 +344,8 @@ impl<'gc> VTable<'gc> {
         context: &mut StringContext<'gc>,
         slot_id: usize,
     ) -> AvmString<'gc> {
-        self.0
-            .slot_table
-            .get(slot_id)
-            .expect("Invalid slot ID")
+        let (vt, local) = self.find_slot_owner(slot_id).expect("Invalid slot ID");
+        vt.0.slot_table[local]
             .property_class
             .get()
             .get_name(context)
@@ -149,7 +356,14 @@ impl<'gc> VTable<'gc> {
             return None;
         }
 
-        self.resolved_traits().get_for_multiname(name).cloned()
+        let mut cur = Some(self);
+        while let Some(vt) = cur {
+            if let Some(prop) = vt.0.resolved_traits.get_for_multiname(name) {
+                return Some(*prop);
+            }
+            cur = vt.0.parent;
+        }
+        None
     }
 
     /// Coerces `value` to the type of the slot with id `slot_id`
@@ -159,51 +373,59 @@ impl<'gc> VTable<'gc> {
         value: Value<'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
-        let mut slot_class = self.0.slot_table[slot_id].property_class.get();
+        let (vt, local) = self.find_slot_owner(slot_id).expect("Invalid slot ID");
+        let mut slot_class = vt.0.slot_table[local].property_class.get();
 
         let (value, changed) = slot_class.coerce(activation, value)?;
 
         // Calling coerce modified `PropertyClass` to cache the class lookup,
         // so store the new value back in the vtable.
         if changed {
-            self.set_slot_class(activation.gc(), slot_id, slot_class);
+            vt.set_local_slot_class(activation.gc(), local, slot_class);
         }
         Ok(value)
     }
 
     pub fn has_trait(self, name: &Multiname<'gc>) -> bool {
-        self.resolved_traits().get_for_multiname(name).is_some()
+        self.get_trait(name).is_some()
     }
 
     pub fn get_method(self, disp_id: usize) -> Option<Method<'gc>> {
-        self.0.method_table.get(disp_id).cloned().map(|x| x.method)
+        self.get_full_method(disp_id).map(|x| x.method)
     }
 
     pub fn get_full_method(self, disp_id: usize) -> Option<&'gc ClassBoundMethod<'gc>> {
-        Gc::as_ref(self.0).method_table.get(disp_id)
+        let mut cur = Some(self);
+        while let Some(vt) = cur {
+            if disp_id >= vt.0.method_offset {
+                let local = disp_id - vt.0.method_offset;
+                return Gc::as_ref(vt.0).method_table.get(local);
+            }
+            cur = vt.0.parent;
+        }
+        None
     }
 
     pub fn slot_count(self) -> usize {
-        self.0.slot_table.len()
-    }
-
-    pub fn slot_table(&self) -> &[SlotInfo<'gc>] {
-        &self.0.slot_table
+        self.0.slot_offset + self.0.slot_table.len()
     }
 
     pub fn slot_class(self, slot_id: usize) -> Option<PropertyClass<'gc>> {
-        self.0
-            .slot_table
-            .get(slot_id)
-            .map(|e| e.property_class.get())
+        let (vt, local) = self.find_slot_owner(slot_id)?;
+        Some(vt.0.slot_table[local].property_class.get())
     }
 
-    pub fn set_slot_class(self, mc: &Mutation<'gc>, slot_id: usize, value: PropertyClass<'gc>) {
+    fn set_local_slot_class(self, mc: &Mutation<'gc>, local: usize, value: PropertyClass<'gc>) {
         let slots = field!(Gc::write(mc, self.0), VTableData, slot_table).as_deref();
-        let slot = &slots[slot_id];
+        let slot = &slots[local];
         let slot = unlock!(slot, SlotInfo, property_class);
 
         slot.set(value);
+    }
+
+    pub fn set_slot_class(self, mc: &Mutation<'gc>, slot_id: usize, value: PropertyClass<'gc>) {
+        let (vt, local) = self.find_slot_owner(slot_id).expect("Invalid slot ID");
+        vt.set_local_slot_class(mc, local, value);
     }
 
     pub fn replace_scopes_with(self, mc: &Mutation<'gc>, new_scope: ScopeChain<'gc>) {
@@ -218,6 +440,7 @@ impl<'gc> VTable<'gc> {
         super_class_obj: Option<ClassObject<'gc>>,
         scope: Option<ScopeChain<'gc>>,
         superclass_vtable: Option<Self>,
+        incremental: bool,
     ) -> Result<VTableData<'gc>, VTableInitError> {
         // Let's talk about slot_ids and disp_ids.
         // Specification is one thing, but reality is another.
@@ -281,26 +504,35 @@ impl<'gc> VTable<'gc> {
         // end of this method, we will append this list to `slot_table`.
         let mut new_slots = Vec::new();
         let mut first_slot_offset = 0;
+        let mut method_offset = 0;
+        let mut parent = None;
         let mut force_auto_assign_slots = false;
 
         if let Some(superclass_vtable) = superclass_vtable {
-            resolved_traits = superclass_vtable.resolved_traits().clone();
-            slot_metadata_table = superclass_vtable.0.slot_metadata_table.clone();
-            disp_metadata_table = superclass_vtable.0.disp_metadata_table.clone();
-            slot_table.extend_from_slice(&superclass_vtable.0.slot_table);
-            method_table.extend_from_slice(&superclass_vtable.0.method_table);
-
             first_slot_offset = superclass_vtable.slot_count();
 
-            if let Some(protected_namespace) = defining_class_def.protected_namespace()
-                && let Some(super_protected_namespace) = superclass_vtable.0.protected_namespace
-            {
-                // Copy all protected traits from superclass
-                // but with this class's protected namespace
-                for (local_name, ns, prop) in superclass_vtable.resolved_traits().iter() {
-                    if ns.exact_version_match(super_protected_namespace) {
-                        let new_name = QName::new(protected_namespace, local_name);
-                        resolved_traits.insert(new_name, *prop);
+            if incremental {
+                parent = Some(superclass_vtable);
+                method_offset = superclass_vtable.method_count();
+            } else {
+                superclass_vtable.flatten_into(
+                    &mut resolved_traits,
+                    &mut slot_metadata_table,
+                    &mut disp_metadata_table,
+                    &mut slot_table,
+                    &mut method_table,
+                );
+
+                if let Some(protected_namespace) = defining_class_def.protected_namespace()
+                    && let Some(super_protected_namespace) = superclass_vtable.0.protected_namespace
+                {
+                    // Copy all protected traits from superclass
+                    // but with this class's protected namespace
+                    for (local_name, ns, prop) in superclass_vtable.iter_resolved_traits() {
+                        if ns.exact_version_match(super_protected_namespace) {
+                            let new_name = QName::new(protected_namespace, local_name);
+                            resolved_traits.insert(new_name, prop);
+                        }
                     }
                 }
             }
@@ -342,7 +574,7 @@ impl<'gc> VTable<'gc> {
                         // note: ideally overwriting other property types
                         // should be a VerifyError
                         None => {
-                            let disp_id = method_table.len();
+                            let disp_id = method_offset + method_table.len();
                             method_table.push(entry);
                             resolved_traits
                                 .insert(trait_data.name(), Property::new_method(disp_id));
@@ -373,7 +605,7 @@ impl<'gc> VTable<'gc> {
                             method_table[*disp_id] = entry;
                         }
                         Some(Property::Virtual { get, .. }) => {
-                            let disp_id = method_table.len();
+                            let disp_id = method_offset + method_table.len();
                             *get = Some(disp_id);
                             method_table.push(entry);
 
@@ -382,7 +614,7 @@ impl<'gc> VTable<'gc> {
                             }
                         }
                         None => {
-                            let disp_id = method_table.len();
+                            let disp_id = method_offset + method_table.len();
                             method_table.push(entry);
                             resolved_traits
                                 .insert(trait_data.name(), Property::new_getter(disp_id));
@@ -413,7 +645,7 @@ impl<'gc> VTable<'gc> {
                             method_table[*disp_id] = entry;
                         }
                         Some(Property::Virtual { set, .. }) => {
-                            let disp_id = method_table.len();
+                            let disp_id = method_offset + method_table.len();
                             method_table.push(entry);
                             *set = Some(disp_id);
 
@@ -422,7 +654,7 @@ impl<'gc> VTable<'gc> {
                             }
                         }
                         None => {
-                            let disp_id = method_table.len();
+                            let disp_id = method_offset + method_table.len();
                             method_table.push(entry);
                             resolved_traits
                                 .insert(trait_data.name(), Property::new_setter(disp_id));
@@ -523,6 +755,9 @@ impl<'gc> VTable<'gc> {
         }
 
         Ok(VTableData {
+            parent,
+            slot_offset: if incremental { first_slot_offset } else { 0 },
+            method_offset,
             scope,
             protected_namespace: defining_class_def.protected_namespace(),
             resolved_traits,
@@ -587,10 +822,10 @@ impl<'gc> VTable<'gc> {
     }
 
     pub fn public_properties(self) -> impl Iterator<Item = (AvmString<'gc>, Property)> {
-        self.resolved_traits()
-            .iter()
+        self.iter_resolved_traits()
+            .into_iter()
             .filter(|(_, ns, _)| ns.is_public_unnamed())
-            .map(|(name, _, prop)| (name, *prop))
+            .map(|(name, _, prop)| (name, prop))
     }
 }
 

@@ -301,7 +301,7 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
 
         let base = self.base();
         let values = base.values();
-        let value = values.get(&key);
+        let value = values.as_deref().and_then(|v| v.get(&key));
         value.map(|v| v.value)
     }
 
@@ -945,6 +945,12 @@ macro_rules! define_weak_enum {
             $vis fn upgrade(self, mc: &Mutation<'gc>) -> Option<$strong_enum<'gc>> {
                 match self {
                     $( Self::$variant(o) => $strong_enum::$variant($variant(o.0.upgrade(mc)?)).into(), )*
+                }
+            }
+
+            $vis fn is_dropped(self) -> bool {
+                match self {
+                    $( Self::$variant(o) => o.0.is_dropped(), )*
                 }
             }
         }

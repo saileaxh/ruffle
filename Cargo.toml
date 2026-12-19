@@ -225,3 +225,6 @@ codegen-units = 64
 # built along with the tests and all of their dependencies would get a full
 # second build.
 panic = "unwind"
+
+[patch.crates-io]
+gc-arena = { path = "vendor/gc-arena" }

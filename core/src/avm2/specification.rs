@@ -293,16 +293,23 @@ impl Definition {
         let prototype = class_object.prototype();
         let prototype_base = prototype.base();
         let prototype_values = prototype_base.values();
-        for (key, value) in prototype_values.iter() {
-            let name = match key {
-                DynamicKey::String(name) => *name,
-                DynamicKey::Uint(key) => AvmString::new_utf8(activation.gc(), key.to_string()),
-                DynamicKey::Object(object) => {
-                    Value::Object(*object).coerce_to_string(activation).unwrap()
+        if let Some(prototype_values) = prototype_values.as_deref() {
+            for (key, value) in prototype_values.iter() {
+                let name = match key {
+                    DynamicKey::String(name) => *name,
+                    DynamicKey::Uint(key) => AvmString::new_utf8(activation.gc(), key.to_string()),
+                    DynamicKey::Object(object) => {
+                        Value::Object(*object).coerce_to_string(activation).unwrap()
+                    }
+                };
+                if &name != b"constructor" {
+                    Self::add_prototype_value(
+                        name,
+                        value.value,
+                        &mut definition.prototype,
+                        activation,
+                    );
                 }
-            };
-            if &name != b"constructor" {
-                Self::add_prototype_value(name, value.value, &mut definition.prototype, activation);
             }
         }
 

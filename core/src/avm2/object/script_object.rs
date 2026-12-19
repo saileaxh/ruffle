@@ -60,8 +60,8 @@ impl ScriptObjectHandle {
 #[collect(no_drop)]
 #[repr(align(8))]
 pub struct ScriptObjectData<'gc> {
-    /// Values stored on this object.
-    values: RefLock<DynamicMap<DynamicKey<'gc>, Value<'gc>>>,
+    /// Values stored on this object (lazily allocated on first dynamic write).
+    values: RefLock<Option<Box<DynamicMap<DynamicKey<'gc>, Value<'gc>>>>>,
 
     /// Slots stored on this object.
     slots: Box<[Lock<Value<'gc>>]>,
@@ -150,17 +150,10 @@ impl<'gc> ScriptObjectData<'gc> {
         proto: Option<Object<'gc>>,
         vtable: VTable<'gc>,
     ) -> Self {
-        let slot_table = vtable.slot_table();
-
-        // We use `iter` and `collect` rather than setting elements of a Box<[]>
-        // or pushing to a Vec for better performance
-        let slots = slot_table
-            .iter()
-            .map(|slot_info| Lock::new(slot_info.default_value))
-            .collect::<Box<_>>();
+        let slots = vtable.init_slots();
 
         ScriptObjectData {
-            values: RefLock::new(Default::default()),
+            values: RefLock::new(None),
             slots,
             proto: Lock::new(proto),
             instance_class,
@@ -174,7 +167,7 @@ pub struct ScriptObjectWrapper<'gc>(pub Gc<'gc, ScriptObjectData<'gc>>);
 
 impl<'gc> ScriptObjectWrapper<'gc> {
     /// Retrieve the values stored directly on this ScriptObjectData.
-    pub fn values(&self) -> Ref<'_, DynamicMap<DynamicKey<'gc>, Value<'gc>>> {
+    pub fn values(&self) -> Ref<'_, Option<Box<DynamicMap<DynamicKey<'gc>, Value<'gc>>>>> {
         self.0.values.borrow()
     }
 
@@ -182,7 +175,18 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         &self,
         mc: &Mutation<'gc>,
     ) -> RefMut<'_, DynamicMap<DynamicKey<'gc>, Value<'gc>>> {
-        unlock!(Gc::write(mc, self.0), ScriptObjectData, values).borrow_mut()
+        let borrow = unlock!(Gc::write(mc, self.0), ScriptObjectData, values).borrow_mut();
+        RefMut::map(borrow, |opt| {
+            opt.get_or_insert_with(|| Box::new(DynamicMap::new())).as_mut()
+        })
+    }
+
+    pub fn values_mut_if_present(
+        &self,
+        mc: &Mutation<'gc>,
+    ) -> Option<RefMut<'_, DynamicMap<DynamicKey<'gc>, Value<'gc>>>> {
+        let borrow = unlock!(Gc::write(mc, self.0), ScriptObjectData, values).borrow_mut();
+        RefMut::filter_map(borrow, |opt| opt.as_deref_mut()).ok()
     }
 
     pub fn get_property_local(
@@ -190,10 +194,11 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         multiname: &Multiname<'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
+        let values = self.values();
         let dynamic_lookup = get_dynamic_property(
             activation,
             multiname,
-            Some(&*self.values()),
+            values.as_deref(),
             self.proto(),
             self.instance_class(),
         )?;
@@ -257,7 +262,9 @@ impl<'gc> ScriptObjectWrapper<'gc> {
 
         if let Some(name) = multiname.local_name() {
             let key = maybe_int_property(name);
-            self.values_mut(mc).remove(&key);
+            if let Some(mut values) = self.values_mut_if_present(mc) {
+                values.remove(&key);
+            }
             true
         } else {
             false
@@ -286,7 +293,10 @@ impl<'gc> ScriptObjectWrapper<'gc> {
             && let Some(name) = name.local_name()
         {
             let key = maybe_int_property(name);
-            return self.values().contains_key(&key);
+            return self
+                .values()
+                .as_deref()
+                .is_some_and(|v| v.contains_key(&key));
         }
         false
     }
@@ -305,22 +315,29 @@ impl<'gc> ScriptObjectWrapper<'gc> {
 
     pub fn get_next_enumerant(self, last_index: u32) -> u32 {
         self.values()
-            .next(last_index as usize)
+            .as_deref()
+            .and_then(|v| v.next(last_index as usize))
             .map(|val| val as u32)
             .unwrap_or(0)
     }
 
     pub fn get_enumerant_name(self, index: u32) -> Option<Value<'gc>> {
-        self.values().key_at(index as usize).map(|key| match key {
-            DynamicKey::String(name) => Value::String(*name),
-            DynamicKey::Object(obj) => Value::Object(*obj),
-            DynamicKey::Uint(val) => Value::Number(*val as f64),
-        })
+        self.values()
+            .as_deref()
+            .and_then(|v| v.key_at(index as usize))
+            .map(|key| match key {
+                DynamicKey::String(name) => Value::String(*name),
+                DynamicKey::Object(obj) => Value::Object(*obj),
+                DynamicKey::Uint(val) => Value::Number(*val as f64),
+            })
     }
 
     pub fn property_is_enumerable(self, name: AvmString<'gc>) -> bool {
         let key = maybe_int_property(name);
-        self.values().get(&key).is_some_and(|prop| prop.enumerable)
+        self.values()
+            .as_deref()
+            .and_then(|v| v.get(&key))
+            .is_some_and(|prop| prop.enumerable)
     }
 
     pub fn set_local_property_is_enumerable(
@@ -330,7 +347,9 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         is_enumerable: bool,
     ) {
         let key = maybe_int_property(name);
-        self.values_mut(mc).set_enumerable(&key, is_enumerable);
+        if let Some(mut values) = self.values_mut_if_present(mc) {
+            values.set_enumerable(&key, is_enumerable);
+        }
     }
 
     /// Get the `Class` for this object.
@@ -431,7 +450,7 @@ pub fn get_dynamic_property<'gc>(
         // First search dynamic properties
         let obj = this_proto.base();
         let values = obj.values();
-        let value = values.get(&key);
+        let value = values.as_deref().and_then(|v| v.get(&key));
 
         if let Some(value) = value {
             return Ok(Some(value.value));

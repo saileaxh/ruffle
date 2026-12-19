@@ -4,40 +4,67 @@ use std::cell::Cell;
 use std::ops::Deref;
 use std::ptr::NonNull;
 
+const INLINE_MAX_BYTES: usize = 20;
+
 /// Internal representation of `AvmAtom`s and (owned) `AvmString`s.
 ///
 /// Using this type directly is dangerous, as it can be used to violate
 /// the interning invariants.
 #[derive(Collect)]
 #[collect(unsafe_drop)]
-pub struct AvmStringRepr<'gc> {
-    #[collect(require_static)]
-    ptr: NonNull<()>,
+pub enum AvmStringRepr<'gc> {
+    /// Short string stored inline (up to 20 Latin1 bytes or 10 UTF-16 code units).
+    Inline {
+        #[collect(require_static)]
+        buf: [u16; INLINE_MAX_BYTES / 2],
+        #[collect(require_static)]
+        meta: wptr::WStrMetadata,
+        #[collect(require_static)]
+        interned: Cell<bool>,
+    },
+    Heap {
+        #[collect(require_static)]
+        ptr: NonNull<()>,
 
-    // Length and is_wide bit.
-    #[collect(require_static)]
-    meta: wptr::WStrMetadata,
+        // Length and is_wide bit.
+        #[collect(require_static)]
+        meta: wptr::WStrMetadata,
 
-    // We abuse WStrMetadata to store capacity and is_interned bit.
-    // If a string is Static or Dependent, the capacity should always be 0.
-    capacity: Cell<wptr::WStrMetadata>,
+        // We abuse WStrMetadata to store capacity and is_interned bit.
+        // If a string is Static or Dependent, the capacity should always be 0.
+        capacity: Cell<wptr::WStrMetadata>,
 
-    // If a string is Static or Dependent, this should always be 0.
-    // If a string is Owned, this indicates used chars, including dependents.
-    // Example: assume a string a="abc" has 10 bytes of capacity (chars_used=3).
-    // Then, with a+"d", we produce a dependent string and owner's chars_used becomes 4.
-    // len <= chars_used <= capacity.
-    chars_used: Cell<u32>,
+        // If a string is Static or Dependent, this should always be 0.
+        // If a string is Owned, this indicates used chars, including dependents.
+        chars_used: Cell<u32>,
 
-    // If Some, the string is Dependent. The owner is assumed to be non-dynamic.
-    owner: Option<Gc<'gc, Self>>,
+        // If Some, the string is Dependent. The owner is assumed to be non-dynamic.
+        owner: Option<Gc<'gc, Self>>,
+    },
 }
 
 impl<'gc> AvmStringRepr<'gc> {
     pub fn from_raw(s: WString, interned: bool) -> Self {
+        let byte_len = s.len() * if s.is_wide() { 2 } else { 1 };
+        if byte_len <= INLINE_MAX_BYTES {
+            let mut buf = [0u16; INLINE_MAX_BYTES / 2];
+            let meta = unsafe { wptr::WStrMetadata::new(s.len(), s.is_wide()) };
+            if byte_len > 0 {
+                let src = s.as_wstr() as *const WStr as *const () as *const u8;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr() as *mut u8, byte_len);
+                }
+            }
+            return Self::Inline {
+                buf,
+                meta,
+                interned: Cell::new(interned),
+            };
+        }
+
         let (ptr, meta, cap) = s.into_parts();
         let capacity = Cell::new(wptr::WStrMetadata::new32(cap, interned));
-        Self {
+        Self::Heap {
             ptr,
             meta,
             capacity,
@@ -53,6 +80,23 @@ impl<'gc> AvmStringRepr<'gc> {
 
     pub fn new_dependent(s: Gc<'gc, Self>, start: usize, end: usize) -> Self {
         let wstr = &s.as_ref()[start..end];
+        let byte_len = wstr.len() * if wstr.is_wide() { 2 } else { 1 };
+        if byte_len <= INLINE_MAX_BYTES {
+            let mut buf = [0u16; INLINE_MAX_BYTES / 2];
+            let meta = unsafe { wptr::WStrMetadata::new(wstr.len(), wstr.is_wide()) };
+            if byte_len > 0 {
+                let src = wstr as *const WStr as *const () as *const u8;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr() as *mut u8, byte_len);
+                }
+            }
+            return Self::Inline {
+                buf,
+                meta,
+                interned: Cell::new(false),
+            };
+        }
+
         let owner = Some(s.owner().unwrap_or(s));
         // Dependent strings are never interned
         let interned = false;
@@ -65,7 +109,7 @@ impl<'gc> AvmStringRepr<'gc> {
         wstr: &'gc WStr,
         interned: bool,
     ) -> Self {
-        Self {
+        Self::Heap {
             owner,
             ptr: NonNull::from_ref(wstr).cast(),
             // SAFETY: `&WStr` references always have valid metadata
@@ -76,47 +120,61 @@ impl<'gc> AvmStringRepr<'gc> {
     }
 
     pub fn try_append_inline(left: Gc<'gc, Self>, right: &WStr) -> Option<Self> {
-        // note: we could also in-place append a byte string to a wide string
-        // But it was skipped for now.
         if left.is_wide() != right.is_wide() {
             return None;
         }
 
-        let left_origin = left.owner().unwrap_or(left);
         let char_size = if left.is_wide() { 2 } else { 1 };
-        /*
-            assumptions:
-            - left.len <= left.chars_used <= left.capacity
-            - left_ptr is inside left_origin_ptr .. left_origin_ptr + left.chars_used
+        let new_len = left.len() + right.len();
+        let new_byte_len = new_len * char_size;
+        if new_byte_len <= INLINE_MAX_BYTES {
+            let mut buf = [0u16; INLINE_MAX_BYTES / 2];
+            let dst = buf.as_mut_ptr() as *mut u8;
+            let left_bytes = left.len() * char_size;
+            let right_bytes = right.len() * char_size;
+            unsafe {
+                if left_bytes > 0 {
+                    let left_src = left.as_wstr() as *const WStr as *const () as *const u8;
+                    std::ptr::copy_nonoverlapping(left_src, dst, left_bytes);
+                }
+                if right_bytes > 0 {
+                    let right_src = right as *const WStr as *const () as *const u8;
+                    std::ptr::copy_nonoverlapping(right_src, dst.add(left_bytes), right_bytes);
+                }
+            }
+            return Some(Self::Inline {
+                buf,
+                meta: unsafe { wptr::WStrMetadata::new(new_len, left.is_wide()) },
+                interned: Cell::new(false),
+            });
+        }
 
-            note: it's possible that left == left_origin.
-        */
+        let left_origin = left.owner().unwrap_or(left);
+        let Self::Heap {
+            ptr: origin_ptr,
+            capacity: origin_cap,
+            chars_used: origin_chars_used,
+            ..
+        } = &*left_origin
+        else {
+            return None;
+        };
+        let Self::Heap { ptr: left_ptr_nn, .. } = &*left else {
+            return None;
+        };
+
         unsafe {
-            let left_origin_ptr = left_origin.ptr.as_ptr() as *const u8;
-            let left_ptr = left.ptr.as_ptr() as *const u8;
-
-            /*
-            Assume a="abc", b=a+"d", c=a.substr(1), we're running d=c+"e"
-
-            a          ->  abc
-            b          ->  abcd
-            c          ->   bc        v left_capacity_end
-            a's memory ->  abcd_______
-                                ^ first_requested
-                                ^ first_available
-
-            We can only append in-place if first_requested and first_available match
-            And we have enough spare capacity.
-            */
+            let left_origin_ptr = origin_ptr.as_ptr() as *const u8;
+            let left_ptr = left_ptr_nn.as_ptr() as *const u8;
 
             let first_available =
-                left_origin_ptr.add(char_size * left_origin.chars_used.get() as usize);
+                left_origin_ptr.add(char_size * origin_chars_used.get() as usize);
             let first_requested = left_ptr.add(char_size * left.len());
 
             let mut chars_available = 0;
             if std::ptr::eq(first_available, first_requested) {
                 let left_capacity_end =
-                    left_origin_ptr.add(char_size * left_origin.capacity.get().len());
+                    left_origin_ptr.add(char_size * origin_cap.get().len());
                 chars_available =
                     ((left_capacity_end as usize) - (first_available as usize)) / char_size;
             }
@@ -125,15 +183,12 @@ impl<'gc> AvmStringRepr<'gc> {
                 let right_ptr = right as *const WStr as *const () as *const u8;
                 std::ptr::copy_nonoverlapping(right_ptr, first_available, char_size * right.len());
 
-                let new_chars_used: usize = left_origin.chars_used.get() as usize + right.len();
+                let new_chars_used: usize = origin_chars_used.get() as usize + right.len();
                 if new_chars_used >= u32::MAX as usize {
-                    // This isn't really about the string length,
-                    // but it's close enough?
                     panic_on_invalid_length(new_chars_used);
                 }
-                left_origin.chars_used.set(new_chars_used as u32);
+                origin_chars_used.set(new_chars_used as u32);
 
-                let new_len = left.len() + right.len();
                 if new_len > WStr::MAX_LEN {
                     panic_on_invalid_length(new_len);
                 }
@@ -153,45 +208,66 @@ impl<'gc> AvmStringRepr<'gc> {
 
     #[inline]
     pub fn is_dependent(&self) -> bool {
-        self.owner.is_some()
+        matches!(self, Self::Heap { owner: Some(_), .. })
     }
 
     #[inline]
     pub fn owner(&self) -> Option<Gc<'gc, Self>> {
-        self.owner
+        match self {
+            Self::Inline { .. } => None,
+            Self::Heap { owner, .. } => *owner,
+        }
     }
 
     #[inline]
     pub fn as_wstr(&self) -> &WStr {
-        // SAFETY: we own a `WString`.
-        unsafe { &*wptr::from_raw_parts(self.ptr.as_ptr(), self.meta) }
+        match self {
+            Self::Inline { buf, meta, .. } => unsafe {
+                &*wptr::from_raw_parts(buf.as_ptr() as *const (), *meta)
+            },
+            Self::Heap { ptr, meta, .. } => unsafe {
+                &*wptr::from_raw_parts(ptr.as_ptr(), *meta)
+            },
+        }
     }
 
     pub fn is_interned(&self) -> bool {
-        self.capacity.get().is_wide()
+        match self {
+            Self::Inline { interned, .. } => interned.get(),
+            Self::Heap { capacity, .. } => capacity.get().is_wide(),
+        }
     }
 
     pub(crate) fn mark_interned(&self) {
         if self.is_dependent() {
             panic!("bug: we interned a dependent string");
         }
-        let cap = self.capacity.get();
-        let new_cap = wptr::WStrMetadata::new32(cap.len32(), true);
-        self.capacity.set(new_cap);
+        match self {
+            Self::Inline { interned, .. } => interned.set(true),
+            Self::Heap { capacity, .. } => {
+                let cap = capacity.get();
+                let new_cap = wptr::WStrMetadata::new32(cap.len32(), true);
+                capacity.set(new_cap);
+            }
+        }
     }
 }
 
 impl Drop for AvmStringRepr<'_> {
     fn drop(&mut self) {
-        let cap = self.capacity.get().len32();
-        if cap > 0 {
-            // SAFETY: we drop the `WString` we logically own.
-            debug_assert!(self.owner.is_none());
-            let _ = unsafe { WString::from_parts(self.ptr, self.meta, cap) };
-        } else {
-            // Nothing to do, this is a Static or a Dependant string.
-            // It could also have been an empty owned WString, but
-            // these don't need to be dropped either.
+        if let Self::Heap {
+            ptr,
+            meta,
+            capacity,
+            owner,
+            ..
+        } = self
+        {
+            let cap = capacity.get().len32();
+            if cap > 0 {
+                debug_assert!(owner.is_none());
+                let _ = unsafe { WString::from_parts(*ptr, *meta, cap) };
+            }
         }
     }
 }

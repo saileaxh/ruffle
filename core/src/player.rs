@@ -3153,6 +3153,13 @@ impl PlayerBuilder {
 
         // Finalize configuration and load the movie.
         let mut player_lock = player.lock().unwrap();
+        {
+            let arena = player_lock.gc_arena.borrow();
+            arena.metrics().set_pacing(gc_arena::metrics::Pacing {
+                sleep_factor: 0.15,
+                ..Default::default()
+            });
+        }
 
         #[cfg(feature = "default_font")]
         if self.default_font {
