@@ -4,7 +4,7 @@ use crate::avm2::function::FunctionArgs;
 pub use crate::avm2::object::xml_list_allocator;
 use crate::avm2::{
     Activation, Error, TObject, Value,
-    e4x::{E4XNode, E4XNodeKind, name_to_multiname, simple_content_to_string},
+    e4x::{E4XNode, E4XElementData, E4XNodeKind, name_to_multiname, simple_content_to_string},
     error::make_error_1086,
     globals::methods::xml as xml_methods,
     multiname::Multiname,
@@ -326,7 +326,8 @@ pub fn text<'gc>(
     let xml_list = this.as_xml_list_object().unwrap();
     let mut nodes = Vec::new();
     for child in xml_list.children().iter() {
-        if let E4XNodeKind::Element { children, .. } = &*child.node().kind() {
+        if let E4XNodeKind::Element(_e4x_el) = &*child.node().kind()  {
+            let E4XElementData {  children, ..  } = &**_e4x_el;
             nodes.extend(
                 children
                     .iter()
@@ -350,7 +351,8 @@ pub fn comments<'gc>(
     let xml_list = this.as_xml_list_object().unwrap();
     let mut nodes = Vec::new();
     for child in xml_list.children().iter() {
-        if let E4XNodeKind::Element { children, .. } = &*child.node().kind() {
+        if let E4XNodeKind::Element(_e4x_el) = &*child.node().kind()  {
+            let E4XElementData {  children, ..  } = &**_e4x_el;
             nodes.extend(
                 children
                     .iter()
@@ -415,7 +417,8 @@ pub fn processing_instructions<'gc>(
     let multiname = name_to_multiname(activation, args.get_value(0), false)?;
     let mut nodes = Vec::new();
     for child in xml_list.children().iter() {
-        if let E4XNodeKind::Element { children, .. } = &*child.node().kind() {
+        if let E4XNodeKind::Element(_e4x_el) = &*child.node().kind()  {
+            let E4XElementData {  children, ..  } = &**_e4x_el;
             nodes.extend(
                 children
                     .iter()

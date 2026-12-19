@@ -1,7 +1,7 @@
 use crate::avm2::activation::Activation;
 use crate::avm2::api_version::ApiVersion;
 use crate::avm2::e4x::{
-    E4XNamespace, E4XNode, E4XNodeKind, handle_input_multiname, namespace_for_multiname,
+    E4XNamespace, E4XNode, E4XElementData, E4XNodeKind, handle_input_multiname, namespace_for_multiname,
     string_to_multiname,
 };
 use crate::avm2::error::make_error_1089;
@@ -744,7 +744,8 @@ impl<'gc> TObject<'gc> for XmlListObject<'gc> {
                 if !y.is_attribute() {
                     // 2.c.viii.1. If r is not null
                     if let Some(r) = r {
-                        let j = if let E4XNodeKind::Element { children, .. } = &*r.kind() {
+                        let j = if let E4XNodeKind::Element(_e4x_el) = &*r.kind()  {
+            let E4XElementData {  children, ..  } = &**_e4x_el;
                             // 2.c.viii.1.a. If (i > 0)
                             let j = if index > 0 {
                                 // 2.c.viii.1.a.i. Let j = 0
@@ -878,7 +879,8 @@ impl<'gc> TObject<'gc> for XmlListObject<'gc> {
                 // 2.f.iii. If parent is not null
                 if let Some(parent) = parent {
                     // 2.f.iii.1. Let q be the property of parent, such that parent[q] is the same object as x[i]
-                    let q = if let E4XNodeKind::Element { children, .. } = &*parent.kind() {
+                    let q = if let E4XNodeKind::Element(_e4x_el) = &*parent.kind()  {
+            let E4XElementData {  children, ..  } = &**_e4x_el;
                         children.iter().position(|x| E4XNode::ptr_eq(*x, child))
                     } else {
                         None
@@ -888,9 +890,10 @@ impl<'gc> TObject<'gc> for XmlListObject<'gc> {
                         // 2.f.iii.2. Call the [[Replace]] method of parent with arguments q and c
                         parent.replace(q, c.into(), activation)?;
 
-                        let E4XNodeKind::Element { children, .. } = &*parent.kind() else {
+                        let E4XNodeKind::Element(_e4x_el) = &*parent.kind() else {
                             unreachable!()
                         };
+        let E4XElementData {  children, ..  } = &**_e4x_el;
 
                         // 2.f.iii.3. For j = 0 to c.[[Length]]-1
                         for (index, child) in c.children_mut(activation.gc()).iter_mut().enumerate()
@@ -925,7 +928,8 @@ impl<'gc> TObject<'gc> for XmlListObject<'gc> {
                 // 2.g.ii. If parent is not null
                 if let Some(parent) = parent {
                     // 2.g.ii.1. Let q be the property of parent, such that parent[q] is the same object as x[i]
-                    let q = if let E4XNodeKind::Element { children, .. } = &*parent.kind() {
+                    let q = if let E4XNodeKind::Element(_e4x_el) = &*parent.kind()  {
+            let E4XElementData {  children, ..  } = &**_e4x_el;
                         children.iter().position(|x| E4XNode::ptr_eq(*x, child))
                     } else {
                         None
@@ -935,9 +939,10 @@ impl<'gc> TObject<'gc> for XmlListObject<'gc> {
                         // 2.g.ii.2. Call the [[Replace]] method of parent with arguments q and V
                         parent.replace(q, value, activation)?;
 
-                        let E4XNodeKind::Element { children, .. } = &*parent.kind() else {
+                        let E4XNodeKind::Element(_e4x_el) = &*parent.kind() else {
                             unreachable!()
                         };
+        let E4XElementData {  children, ..  } = &**_e4x_el;
 
                         // 2.g.ii.3. Let V = parent[q]
                         value = XmlObject::new(children[q], activation).into();

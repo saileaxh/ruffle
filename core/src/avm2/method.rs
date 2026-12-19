@@ -7,7 +7,7 @@ use crate::avm2::error::{
     Error, Error1014Type, make_error_1014, make_error_1027, make_error_1079, make_error_1107,
 };
 use crate::avm2::function::FunctionArgs;
-use crate::avm2::object::{ClassObject, FunctionObject};
+use crate::avm2::object::{ClassObject, FunctionObject, FunctionObjectWeak, TObject, WeakObject};
 use crate::avm2::script::TranslationUnit;
 use crate::avm2::value::{Value, ValueKey, abc_default_value};
 use crate::avm2::verify::VerifiedMethodInfo;
@@ -99,6 +99,57 @@ impl<'gc> ParamConfig<'gc> {
 #[collect(no_drop)]
 pub struct Method<'gc>(Gc<'gc, MethodData<'gc>>);
 
+#[derive(Collect, Default)]
+#[collect(no_drop)]
+pub struct BoundMethodCache<'gc> {
+    object_entries: HashMap<usize, (WeakObject<'gc>, FunctionObjectWeak<'gc>)>,
+    primitive_entries: HashMap<ValueKey<'gc>, FunctionObjectWeak<'gc>>,
+    #[collect(require_static)]
+    inserts_since_prune: u32,
+}
+
+impl<'gc> BoundMethodCache<'gc> {
+    pub fn get_or_init(
+        &mut self,
+        mc: &Mutation<'gc>,
+        receiver: Value<'gc>,
+        init: impl FnOnce() -> FunctionObject<'gc>,
+    ) -> FunctionObject<'gc> {
+        if let Value::Object(obj) = receiver {
+            let key = obj.as_ptr() as usize;
+            if let Some((weak_recv, weak_func)) = self.object_entries.get(&key)
+                && !weak_recv.is_dropped()
+                && let Some(func_data) = weak_func.0.upgrade(mc)
+            {
+                return FunctionObject(func_data);
+            }
+            self.inserts_since_prune = self.inserts_since_prune.wrapping_add(1);
+            if self.inserts_since_prune >= 32 {
+                self.object_entries
+                    .retain(|_, (wr, wf)| !wr.is_dropped() && !wf.0.is_dropped());
+                self.inserts_since_prune = 0;
+            }
+            let func = init();
+            self.object_entries.insert(
+                key,
+                (obj.downgrade(), FunctionObjectWeak(Gc::downgrade(func.0))),
+            );
+            func
+        } else {
+            let key = ValueKey(receiver);
+            if let Some(weak_func) = self.primitive_entries.get(&key)
+                && let Some(func_data) = weak_func.0.upgrade(mc)
+            {
+                return FunctionObject(func_data);
+            }
+            let func = init();
+            self.primitive_entries
+                .insert(key, FunctionObjectWeak(Gc::downgrade(func.0)));
+            func
+        }
+    }
+}
+
 #[derive(Collect)]
 #[collect(no_drop)]
 struct MethodData<'gc> {
@@ -130,10 +181,8 @@ struct MethodData<'gc> {
     /// The class that this method is bound to.
     association: OnceLock<MethodAssociation<'gc>>,
 
-    /// Bound methods associated with this `Method`.
-    ///
-    /// TODO: This should be a weak map
-    bound_methods: RefLock<HashMap<ValueKey<'gc>, FunctionObject<'gc>>>,
+    /// Weakly-cached bound methods associated with this `Method` (lazily allocated).
+    bound_methods: RefLock<Option<Box<BoundMethodCache<'gc>>>>,
 
     /// Whether or not this method was declared as a free-standing function.
     ///
@@ -238,7 +287,7 @@ impl<'gc> Method<'gc> {
                 return_type,
                 resolved_info: OnceLock::new(),
                 association: OnceLock::new(),
-                bound_methods: RefLock::new(HashMap::new()),
+                bound_methods: RefLock::new(None),
                 is_function,
                 is_unchecked: is_function && all_params_unchecked,
             },
@@ -467,8 +516,12 @@ impl<'gc> Method<'gc> {
     pub fn bound_methods(
         &self,
         mc: &Mutation<'gc>,
-    ) -> RefMut<'_, HashMap<ValueKey<'gc>, FunctionObject<'gc>>> {
-        unlock!(Gc::write(mc, self.0), MethodData, bound_methods).borrow_mut()
+    ) -> RefMut<'_, BoundMethodCache<'gc>> {
+        let borrow = unlock!(Gc::write(mc, self.0), MethodData, bound_methods).borrow_mut();
+        RefMut::map(borrow, |opt| {
+            opt.get_or_insert_with(|| Box::new(BoundMethodCache::default()))
+                .as_mut()
+        })
     }
 
     pub fn is_function(self) -> bool {

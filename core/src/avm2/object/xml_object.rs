@@ -2,7 +2,7 @@
 
 use crate::avm2::activation::Activation;
 use crate::avm2::e4x::{
-    E4XNamespace, E4XNode, E4XNodeKind, handle_input_multiname, namespace_for_multiname,
+    E4XNamespace, E4XNode, E4XElementData, E4XNodeKind, handle_input_multiname, namespace_for_multiname,
     string_to_multiname,
 };
 use crate::avm2::error::make_error_1087;
@@ -86,12 +86,12 @@ impl<'gc> XmlObject<'gc> {
         activation: &mut Activation<'_, 'gc>,
         name: &Multiname<'gc>,
     ) -> XmlListObject<'gc> {
-        let matched_children = if let E4XNodeKind::Element {
-            children,
-            attributes,
-            ..
-        } = &*self.0.node.get().kind()
-        {
+        let matched_children = if let E4XNodeKind::Element(_e4x_el) = &*self.0.node.get().kind() {
+            let E4XElementData {
+                children,
+                attributes,
+                ..
+            } = &**_e4x_el;
             let search_children = if name.is_attribute() {
                 attributes
             } else {
@@ -138,7 +138,8 @@ impl<'gc> XmlObject<'gc> {
         if let Some(local_name) = name.local_name()
             && let Ok(index) = local_name.parse::<usize>()
         {
-            let result = if let E4XNodeKind::Element { children, .. } = &*self.node().kind() {
+            let result = if let E4XNodeKind::Element(_e4x_el) = &*self.node().kind()  {
+            let E4XElementData {  children, ..  } = &**_e4x_el;
                 if let Some(node) = children.get(index) {
                     vec![E4XOrXml::E4X(*node)]
                 } else {
@@ -168,7 +169,8 @@ impl<'gc> XmlObject<'gc> {
         name: &Multiname<'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> XmlListObject<'gc> {
-        let children = if let E4XNodeKind::Element { children, .. } = &*self.node().kind() {
+        let children = if let E4XNodeKind::Element(_e4x_el) = &*self.node().kind()  {
+            let E4XElementData {  children, ..  } = &**_e4x_el;
             children
                 .iter()
                 .filter(|node| node.is_element() && node.matches_name(name))
@@ -536,9 +538,10 @@ impl<'gc> TObject<'gc> for XmlObject<'gc> {
                     *old_value = value;
 
                     let node = self.0.node.get();
-                    let E4XNodeKind::Element { attributes, .. } = &mut *node.kind_mut(gc) else {
+                    let E4XNodeKind::Element(_e4x_el) = &mut *node.kind_mut(gc) else {
                         return Ok(());
                     };
+        let E4XElementData {  attributes, ..  } = &mut **_e4x_el;
                     old_attr.set_parent(Some(self.node()), gc);
                     attributes.insert(index, old_attr);
                     old_value_copy
@@ -567,9 +570,10 @@ impl<'gc> TObject<'gc> for XmlObject<'gc> {
                 {
                     // 6.f.iv. Let x.[[Attributes]] = x.[[Attributes]] ∪ { a }
                     let node = self.0.node.get();
-                    let E4XNodeKind::Element { attributes, .. } = &mut *node.kind_mut(gc) else {
+                    let E4XNodeKind::Element(_e4x_el) = &mut *node.kind_mut(gc) else {
                         return Ok(());
                     };
+        let E4XElementData {  attributes, ..  } = &mut **_e4x_el;
                     attributes.push(attr);
                 }
 
@@ -639,10 +643,10 @@ impl<'gc> TObject<'gc> for XmlObject<'gc> {
 
         // 13. If (primitiveAssign == true)
         if primitive_assign {
-            let E4XNodeKind::Element { children, .. } = &mut *self_node.kind_mut(activation.gc())
-            else {
+            let E4XNodeKind::Element(_e4x_el) = &mut *self_node.kind_mut(activation.gc()) else {
                 unreachable!("Node should be of Element kind");
             };
+        let E4XElementData {  children, ..  } = &mut **_e4x_el;
 
             // 13.a. Delete all the properties of the XML object x[i]
             children[index].remove_all_children(activation.gc());
@@ -730,9 +734,10 @@ impl<'gc> TObject<'gc> for XmlObject<'gc> {
             return Ok(true);
         }
 
-        let E4XNodeKind::Element { children, .. } = &mut *node.kind_mut(activation.gc()) else {
+        let E4XNodeKind::Element(_e4x_el) = &mut *node.kind_mut(activation.gc()) else {
             return Ok(true);
         };
+        let E4XElementData {  children, ..  } = &mut **_e4x_el;
 
         // 4. Let dp = 0
         // 5. For q = 0 to x.[[Length]]-1
